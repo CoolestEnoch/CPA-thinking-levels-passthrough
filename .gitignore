@@ -1,0 +1,5 @@
+# Cargo build output
+/target/
+
+# Local CLIProxyAPI reference checkout
+/_cpa_ref/
