@@ -2,6 +2,8 @@
 
 通过 CLIProxyAPI 原生 C ABI（`response_interceptor` / `response.intercept_after` 钩子）拦截 `model_list` 响应，自动读取 CPA 自身 `config.yaml` 中配置的各个上游渠道（无需在插件中重复填写上游 URL 或 API Key），拉取上游 `/v1/models` 真实的思考能力元数据并合并 `config.yaml` 中显式配置的 `thinking.levels`，使下游客户端能够拿到每个模型真实的思考等级。
 
+> 解决[该issues](https://github.com/router-for-me/CLIProxyAPI/issues/7367)中not planned的需求。
+
 ## 构建
 
 ```bash
