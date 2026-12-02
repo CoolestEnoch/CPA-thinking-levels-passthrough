@@ -88,6 +88,15 @@ const SAMPLE_VLLM_MODELS: &str = r#"{
           "type": "model"
         }
       }
+    },
+    {
+      "id": "vllm-small-4k",
+      "object": "model",
+      "owned_by": "vllm",
+      "root": "/models/vllm-small",
+      "parent": null,
+      "max_model_len": 4096,
+      "permission": [{"id": "modelperm-1", "allow_sampling": true}]
     }
   ]
 }"#;
@@ -297,6 +306,15 @@ claude-api-key:
                 "slug": "claude-custom",
                 "default_reasoning_level": "medium",
                 "supported_reasoning_levels": []
+            },
+            {
+                "slug": "vllm-small-4k",
+                "context_window": 272000,
+                "max_context_window": 272000,
+                "default_reasoning_level": "medium",
+                "supported_reasoning_levels": [
+                    {"effort": "low", "description": "Fast"}
+                ]
             }
         ]
     });
@@ -349,12 +367,19 @@ claude-api-key:
         .collect();
     assert_eq!(claude_efforts, vec!["max", "xhigh", "high"]);
 
+    // 纯 vLLM 模型（仅返回 max_model_len=4096，无 thinking 元数据）应覆盖 Codex 的 272000 窗口
+    assert_eq!(models[5]["context_window"], 4096);
+    assert_eq!(models[5]["max_context_window"], 4096);
+    assert_eq!(models[5]["max_model_len"], 4096);
+    assert_eq!(models[5]["default_reasoning_level"], "medium");
+
     // 2. 标准 OpenAI 格式 (/v1/models) 命中缓存
     let openai_input = json!({
         "object": "list",
         "data": [
             {"id": "Qwen3.8-27B", "object": "model", "owned_by": "A6000 vllm"},
-            {"id": "claude-custom", "object": "model", "owned_by": "anthropic"}
+            {"id": "claude-custom", "object": "model", "owned_by": "anthropic"},
+            {"id": "vllm-small-4k", "object": "model", "owned_by": "vllm"}
         ]
     });
     let openai_out = intercept_model_list(&plugin, &openai_input);
@@ -362,13 +387,18 @@ claude-api-key:
     assert_eq!(data[0]["thinking"]["levels"], json!(["low", "medium", "xhigh"]));
     assert_eq!(data[0]["thinking"]["default_level"], "xhigh");
     assert_eq!(data[1]["thinking"]["levels"], json!(["max", "xhigh", "high"]));
+    assert_eq!(data[2]["max_model_len"], 4096);
+    assert_eq!(data[2]["root"], "/models/vllm-small");
+    assert!(data[2].get("permission").is_some());
+    assert!(data[2].get("thinking").is_none());
 
     // 3. Grok shell 格式
     let grok_input = json!({
         "object": "list",
         "data": [
             {"id": "Qwen3.8-27B", "api_backend": "responses", "reasoning_efforts": [{"value": "low"}, {"value": "medium"}, {"value": "high"}]},
-            {"id": "Qwen3-Embedding-0.6B", "api_backend": "responses", "reasoning_efforts": [{"value": "low"}, {"value": "medium"}, {"value": "high"}]}
+            {"id": "Qwen3-Embedding-0.6B", "api_backend": "responses", "reasoning_efforts": [{"value": "low"}, {"value": "medium"}, {"value": "high"}]},
+            {"id": "vllm-small-4k", "api_backend": "responses", "reasoning_efforts": [{"value": "low"}]}
         ]
     });
     let grok_out = intercept_model_list(&plugin, &grok_input);
@@ -378,6 +408,8 @@ claude-api-key:
         json!([{"value": "low"}, {"value": "medium"}, {"value": "xhigh"}])
     );
     assert_eq!(grok_data[1]["reasoning_efforts"], json!([]));
+    assert_eq!(grok_data[2]["context_length"], 4096);
+    assert_eq!(grok_data[2]["max_model_len"], 4096);
 
     // 缓存命中：上游总共只拉取了 1 次
     assert_eq!(UPSTREAM_HTTP_CALLS.load(Ordering::SeqCst), 1);

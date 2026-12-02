@@ -95,6 +95,8 @@ pub struct CpaModelEntry {
     pub name: String,
     #[serde(default, deserialize_with = "null_default")]
     pub alias: String,
+    #[serde(rename = "max-context-length", default, deserialize_with = "null_default")]
+    pub max_context_length: u64,
     #[serde(default)]
     pub thinking: Option<CpaThinkingConfig>,
 }

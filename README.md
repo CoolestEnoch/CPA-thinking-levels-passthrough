@@ -49,7 +49,7 @@ plugins:
 
 插件会同时适配 CPA 的三种模型列表输出格式，并且对非 `model_list`（如正常对话推理）响应直接放行：
 
-1. **标准 `GET /v1/models`**：为匹配到的模型注入 `thinking` 字段（`control`、`levels`、`default_level`、`enabled_by_default`、`toggle_parameter`），并在 `passthrough_meta: true` 时保留上游 `meta`。
-2. **Codex 客户端 `GET /v1/models?client_version=cpa`**：将每个匹配模型的 `supported_reasoning_levels` 与 `default_reasoning_level` 替换为上游真实值（不支持等级的模型置为空数组 `[]` 并移除 `default_reasoning_level`）。
-3. **Grok 客户端 `GET /v1/models`（`User-Agent: grok-shell`）**：将每个匹配模型的 `reasoning_efforts` 替换为上游真实值。
+1. **标准 `GET /v1/models`**：透传上游（如 vLLM / llama-swap）返回的扩展字段（`max_model_len`、`context_length`、`max_output_tokens`、`max_completion_tokens`、`root`、`parent`、`permission`、`description`、`status` 等），为有思考能力元数据的模型注入 `thinking` 字段（`control`、`levels`、`default_level`、`enabled_by_default`、`toggle_parameter`），并在 `passthrough_meta: true` 时保留上游 `meta`。
+2. **Codex 客户端 `GET /v1/models?client_version=cpa`**：将每个匹配模型的 `supported_reasoning_levels` 与 `default_reasoning_level` 替换为上游真实值（不支持等级的模型置为空数组 `[]` 并移除 `default_reasoning_level`），并在上游返回 `max_model_len` / `context_length` 或 `config.yaml` 配置 `max-context-length` 时覆盖 `context_window`、`max_context_window` 与 `max_model_len`。
+3. **Grok 客户端 `GET /v1/models`（`User-Agent: grok-shell`）**：将每个匹配模型的 `reasoning_efforts` 替换为上游真实值，并在已知上下文长度时补齐 `context_length` 与 `max_model_len`。
 4. **单模型查询 `GET /v1/models/:model`**：CPA 内部先经过 `WriteModelListResponse` 拦截器再筛选单条记录，因此自动生效。

@@ -3,7 +3,7 @@ use crate::config::{normalize_models_url, PluginConfig};
 use crate::cpa_config::{
     load_cpa_config, resolve_cpa_config_path, CpaModelEntry, CpaThinkingConfig,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -36,7 +36,6 @@ pub struct UpstreamThinking {
     pub default_level: Option<String>,
     pub thinking_enabled_by_default: Option<bool>,
     pub thinking_toggle_parameter: Option<String>,
-    pub raw_meta: Option<Value>,
 }
 
 impl UpstreamThinking {
@@ -73,7 +72,24 @@ impl UpstreamThinking {
     }
 }
 
-pub type UpstreamCatalog = HashMap<String, UpstreamThinking>;
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UpstreamModelInfo {
+    pub thinking: Option<UpstreamThinking>,
+    pub max_model_len: Option<u64>,
+    pub raw_meta: Option<Value>,
+    pub extra_fields: Map<String, Value>,
+}
+
+impl UpstreamModelInfo {
+    fn is_empty(&self) -> bool {
+        self.thinking.is_none()
+            && self.max_model_len.is_none()
+            && self.raw_meta.is_none()
+            && self.extra_fields.is_empty()
+    }
+}
+
+pub type UpstreamCatalog = HashMap<String, UpstreamModelInfo>;
 
 struct CachedCatalog {
     config_path: PathBuf,
@@ -90,14 +106,15 @@ pub fn invalidate_cache() {
     }
 }
 
-/// 自动读取 CPA 自身的 config.yaml，拉取所有已启用的 openai-compatibility 上游真实思考能力，
-/// 并合并 config.yaml 中显式声明的 models[].thinking 配置。
+/// 自动读取 CPA 自身的 config.yaml，拉取所有已启用的 openai-compatibility 上游真实模型元数据（思考等级、max_model_len 等），
+/// 并合并 config.yaml 中显式声明的 models[].thinking 与 max-context-length 配置。
 pub fn fetch_catalog(
     plugin_cfg: &PluginConfig,
     host_callback_id: Option<&str>,
 ) -> Result<UpstreamCatalog, String> {
-    let config_path = resolve_cpa_config_path(plugin_cfg.config_path.as_deref())
-        .ok_or_else(|| "unable to locate CPA config.yaml from process args or working directory".to_string())?;
+    let config_path = resolve_cpa_config_path(plugin_cfg.config_path.as_deref()).ok_or_else(
+        || "unable to locate CPA config.yaml from process args or working directory".to_string(),
+    )?;
 
     let current_mtime = fs::metadata(&config_path)
         .ok()
@@ -120,12 +137,12 @@ pub fn fetch_catalog(
     let (cpa_cfg, loaded_mtime) = load_cpa_config(&config_path)?;
     let mut merged: UpstreamCatalog = HashMap::new();
 
-    // 1. 先收集 CPA config.yaml 中各渠道显式配置的 models[].thinking（对应 Issue #7367）
+    // 1. 先收集 CPA config.yaml 中各渠道显式配置的 models[].thinking / max-context-length
     for provider in cpa_cfg.all_generic_providers() {
         if provider.disabled {
             continue;
         }
-        apply_configured_thinking(&mut merged, &provider.prefix, &provider.models);
+        apply_configured_overrides(&mut merged, &provider.prefix, &provider.models);
     }
 
     // 2. 遍历所有启用的 openai-compatibility 上游（同时兼容 v7 顶层与 v8 api-keys 嵌套格式）
@@ -182,8 +199,8 @@ pub fn fetch_catalog(
             }
         }
 
-        // 若管理员在 CPA config.yaml 里为某些模型显式写了 thinking.levels，以显式配置优先
-        apply_configured_thinking(&mut merged, &provider.prefix, &provider.models);
+        // 若管理员在 CPA config.yaml 里为某些模型显式写了 thinking.levels 或 max-context-length，以显式配置优先合并
+        apply_configured_overrides(&mut merged, &provider.prefix, &provider.models);
     }
 
     if plugin_cfg.cache_ttl_seconds > 0 {
@@ -217,12 +234,10 @@ fn merge_provider_upstream(
     configured_models: &[CpaModelEntry],
     upstream_map: UpstreamCatalog,
 ) {
-    // 按上游原始 ID 及 prefix 映射写入
     for (upstream_id, info) in &upstream_map {
         merged.insert(apply_prefix(prefix, upstream_id), info.clone());
     }
 
-    // 处理 CPA config.yaml 中的 model alias 映射（name -> alias）
     for model_cfg in configured_models {
         let name = model_cfg.name.trim();
         let alias = model_cfg.alias.trim();
@@ -235,23 +250,30 @@ fn merge_provider_upstream(
     }
 }
 
-fn apply_configured_thinking(
+fn apply_configured_overrides(
     merged: &mut UpstreamCatalog,
     prefix: &str,
     models: &[CpaModelEntry],
 ) {
     for model_cfg in models {
-        let Some(thinking_cfg) = model_cfg.thinking.as_ref() else {
+        if model_cfg.thinking.is_none() && model_cfg.max_context_length == 0 {
             continue;
-        };
-        let info = thinking_from_cpa_config(thinking_cfg);
+        }
         let target_id = if !model_cfg.alias.trim().is_empty() {
             model_cfg.alias.trim()
         } else {
             model_cfg.name.trim()
         };
-        if !target_id.is_empty() {
-            merged.insert(apply_prefix(prefix, target_id), info);
+        if target_id.is_empty() {
+            continue;
+        }
+        let key = apply_prefix(prefix, target_id);
+        let entry = merged.entry(key).or_default();
+        if let Some(thinking_cfg) = model_cfg.thinking.as_ref() {
+            entry.thinking = Some(thinking_from_cpa_config(thinking_cfg));
+        }
+        if model_cfg.max_context_length > 0 && entry.max_model_len.is_none() {
+            entry.max_model_len = Some(model_cfg.max_context_length);
         }
     }
 }
@@ -273,7 +295,6 @@ fn thinking_from_cpa_config(cfg: &CpaThinkingConfig) -> UpstreamThinking {
         default_level,
         thinking_enabled_by_default: None,
         thinking_toggle_parameter: None,
-        raw_meta: None,
     }
 }
 
@@ -302,16 +323,88 @@ pub fn parse_upstream_models_json(body: &[u8]) -> Result<UpstreamCatalog, String
             continue;
         };
 
-        if let Some(thinking) = extract_model_thinking(obj) {
-            catalog.insert(id.to_string(), thinking);
+        let info = extract_model_info(obj);
+        if !info.is_empty() {
+            catalog.insert(id.to_string(), info);
         }
     }
     Ok(catalog)
 }
 
-fn extract_model_thinking(obj: &serde_json::Map<String, Value>) -> Option<UpstreamThinking> {
+fn extract_model_info(obj: &Map<String, Value>) -> UpstreamModelInfo {
+    let thinking = extract_model_thinking(obj);
+    let max_model_len = extract_max_model_len(obj);
     let raw_meta = obj.get("meta").cloned();
+    let extra_fields = extract_passthrough_fields(obj);
 
+    UpstreamModelInfo {
+        thinking,
+        max_model_len,
+        raw_meta,
+        extra_fields,
+    }
+}
+
+fn extract_max_model_len(obj: &Map<String, Value>) -> Option<u64> {
+    for key in [
+        "max_model_len",
+        "context_length",
+        "max_context_length",
+        "max_context_window",
+        "context_window",
+        "input_token_limit",
+    ] {
+        if let Some(n) = obj.get(key).and_then(as_positive_u64) {
+            return Some(n);
+        }
+    }
+
+    if let Some(meta) = obj.get("meta").and_then(Value::as_object) {
+        if let Some(n) = meta.get("n_ctx_train").and_then(as_positive_u64) {
+            return Some(n);
+        }
+        if let Some(ls) = meta.get("llamaswap").and_then(Value::as_object) {
+            for key in ["max_model_len", "context_length", "context_window"] {
+                if let Some(n) = ls.get(key).and_then(as_positive_u64) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn as_positive_u64(v: &Value) -> Option<u64> {
+    v.as_u64().filter(|&n| n > 0)
+}
+
+/// 保留上游（如 vLLM / llama-swap / SGLang）在 /v1/models 中返回的扩展字段（如 max_model_len、
+/// root、parent、permission、max_output_tokens、max_completion_tokens、context_length、status、description 等），
+/// 仅排除 CPA 自身维护的基础字段及由插件单独处理的思考能力/meta 字段。
+fn extract_passthrough_fields(obj: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (k, v) in obj {
+        match k.as_str() {
+            "id"
+            | "slug"
+            | "object"
+            | "created"
+            | "owned_by"
+            | "meta"
+            | "thinking"
+            | "supported_reasoning_levels"
+            | "default_reasoning_level"
+            | "reasoning_efforts" => continue,
+            _ => {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    out
+}
+
+fn extract_model_thinking(obj: &Map<String, Value>) -> Option<UpstreamThinking> {
     // 1. 优先解析 llama-swap / vLLM 格式：meta.llamaswap
     if let Some(llamaswap) = obj
         .get("meta")
@@ -352,7 +445,6 @@ fn extract_model_thinking(obj: &serde_json::Map<String, Value>) -> Option<Upstre
             default_level,
             thinking_enabled_by_default,
             thinking_toggle_parameter,
-            raw_meta,
         });
     }
 
@@ -378,7 +470,6 @@ fn extract_model_thinking(obj: &serde_json::Map<String, Value>) -> Option<Upstre
                 .get("toggle_parameter")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
-            raw_meta,
         });
     }
 
@@ -409,7 +500,6 @@ fn extract_model_thinking(obj: &serde_json::Map<String, Value>) -> Option<Upstre
             default_level,
             thinking_enabled_by_default: None,
             thinking_toggle_parameter: None,
-            raw_meta,
         });
     }
 
@@ -438,7 +528,6 @@ fn extract_model_thinking(obj: &serde_json::Map<String, Value>) -> Option<Upstre
             default_level: None,
             thinking_enabled_by_default: None,
             thinking_toggle_parameter: None,
-            raw_meta,
         });
     }
 
