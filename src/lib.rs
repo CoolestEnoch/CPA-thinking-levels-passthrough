@@ -6,13 +6,14 @@ pub mod upstream;
 
 use crate::abi::{
     clear_host, free_owned_buffer, host_log, store_host, write_buffer, CliproxyBuffer,
-    CliproxyHostApi, CliproxyPluginApi, ABI_VERSION,
+    CliproxyHostApi, CliproxyPluginApi, ABI_VERSION, PROBE_DEPTH_HEADER,
 };
-use crate::config::PluginConfig;
+use crate::config::{PluginConfig, DEFAULT_CACHE_TTL_SECONDS, DEFAULT_UPSTREAM_TIMEOUT_MS};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::ffi::{c_void, CStr};
 use std::os::raw::c_char;
 use std::ptr;
@@ -20,7 +21,9 @@ use std::sync::RwLock;
 
 const PLUGIN_NAME: &str = "thinking-levels-passthrough";
 const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
-const SCHEMA_VERSION: u32 = 1;
+const MAX_SCHEMA_VERSION: u32 = 13;
+const SCHEMA_VERSION_OMIT_RESPONSE_REQUEST_BODIES: u32 = 13;
+const MAX_PROBE_DEPTH: u8 = 4;
 
 static CONFIG: RwLock<Option<PluginConfig>> = RwLock::new(None);
 
@@ -28,12 +31,16 @@ static CONFIG: RwLock<Option<PluginConfig>> = RwLock::new(None);
 struct LifecycleRequest {
     #[serde(default)]
     config_yaml: Option<String>,
+    #[serde(default)]
+    schema_version: u32,
 }
 
 #[derive(Deserialize)]
 struct ResponseInterceptRequest {
     #[serde(rename = "Kind", default)]
     kind: String,
+    #[serde(rename = "RequestHeaders", default)]
+    request_headers: BTreeMap<String, Vec<String>>,
     #[serde(rename = "Body", default)]
     body: Option<String>,
     #[serde(default)]
@@ -122,9 +129,17 @@ pub fn dispatch_method(method: &str, request: &[u8]) -> String {
     }
 }
 
+fn negotiate_schema_version(host_schema_version: u32) -> u32 {
+    if host_schema_version == 0 {
+        1
+    } else {
+        host_schema_version.min(MAX_SCHEMA_VERSION)
+    }
+}
+
 fn handle_register_or_reconfigure(request: &[u8]) -> String {
-    let parsed_cfg = if request.is_empty() {
-        PluginConfig::default()
+    let (parsed_cfg, host_schema_version) = if request.is_empty() {
+        (PluginConfig::default(), 0)
     } else {
         let lifecycle: LifecycleRequest = match serde_json::from_slice(request) {
             Ok(v) => v,
@@ -148,7 +163,7 @@ fn handle_register_or_reconfigure(request: &[u8]) -> String {
             _ => Vec::new(),
         };
         match PluginConfig::from_yaml_bytes(&yaml_bytes) {
-            Ok(cfg) => cfg,
+            Ok(cfg) => (cfg, lifecycle.schema_version),
             Err(e) => return error_envelope("invalid_config", &e),
         }
     };
@@ -158,10 +173,20 @@ fn handle_register_or_reconfigure(request: &[u8]) -> String {
     }
     upstream::invalidate_cache();
 
+    let negotiated_schema = negotiate_schema_version(host_schema_version);
+    let mut capabilities = serde_json::Map::new();
+    capabilities.insert("response_interceptor".to_string(), json!(true));
+    if negotiated_schema >= SCHEMA_VERSION_OMIT_RESPONSE_REQUEST_BODIES {
+        capabilities.insert(
+            "response_interceptor_omit_request_bodies".to_string(),
+            json!(true),
+        );
+    }
+
     let registration = json!({
         "ok": true,
         "result": {
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": negotiated_schema,
             "metadata": {
                 "Name": PLUGIN_NAME,
                 "Version": PLUGIN_VERSION,
@@ -171,8 +196,14 @@ fn handle_register_or_reconfigure(request: &[u8]) -> String {
                     {
                         "Name": "cache_ttl_seconds",
                         "Type": "integer",
-                        "Default": 30,
-                        "Description": "Cache TTL in seconds for upstream model thinking capabilities (0 disables caching)."
+                        "Default": DEFAULT_CACHE_TTL_SECONDS,
+                        "Description": "Cache TTL in seconds for upstream model thinking capabilities (0 disables caching; stale cache is served while refreshing in background)."
+                    },
+                    {
+                        "Name": "upstream_timeout_ms",
+                        "Type": "integer",
+                        "Default": DEFAULT_UPSTREAM_TIMEOUT_MS,
+                        "Description": "Per-upstream timeout in milliseconds when probing /v1/models (500-60000)."
                     },
                     {
                         "Name": "toggle_levels",
@@ -194,16 +225,75 @@ fn handle_register_or_reconfigure(request: &[u8]) -> String {
                     }
                 ]
             },
-            "capabilities": {
-                "response_interceptor": true
-            }
+            "capabilities": capabilities
         }
     });
 
     registration.to_string()
 }
 
+/// 利用 CPA ABI 保证 `Kind` 位于 `ResponseInterceptRequest` 首个 JSON 字段的特性，
+/// 在反序列化大响应体之前以零分配方式快速识别并放行非 `model_list` 响应。
+fn fast_peek_kind(raw: &[u8]) -> Option<&str> {
+    let mut idx = 0;
+    let skip_ws = |i: &mut usize| {
+        while *i < raw.len() && matches!(raw[*i], b' ' | b'\t' | b'\r' | b'\n') {
+            *i += 1;
+        }
+    };
+    skip_ws(&mut idx);
+    if raw.get(idx) != Some(&b'{') {
+        return None;
+    }
+    idx += 1;
+    skip_ws(&mut idx);
+    const KEY: &[u8] = b"\"Kind\"";
+    if !raw.get(idx..)?.starts_with(KEY) {
+        return None;
+    }
+    idx += KEY.len();
+    skip_ws(&mut idx);
+    if raw.get(idx) != Some(&b':') {
+        return None;
+    }
+    idx += 1;
+    skip_ws(&mut idx);
+    if raw.get(idx) != Some(&b'"') {
+        return None;
+    }
+    idx += 1;
+    let start = idx;
+    while idx < raw.len() {
+        let b = raw[idx];
+        if b == b'\\' {
+            return None;
+        }
+        if b == b'"' {
+            return std::str::from_utf8(&raw[start..idx]).ok();
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn extract_probe_depth(headers: &BTreeMap<String, Vec<String>>) -> u8 {
+    for (k, vals) in headers {
+        if k.eq_ignore_ascii_case(PROBE_DEPTH_HEADER) {
+            if let Some(v) = vals.first().and_then(|s| s.trim().parse::<u8>().ok()) {
+                return v;
+            }
+        }
+    }
+    0
+}
+
 fn handle_response_intercept_after(request: &[u8]) -> String {
+    if let Some(kind) = fast_peek_kind(request) {
+        if !kind.is_empty() && kind != "model_list" {
+            return r#"{"ok":true,"result":{}}"#.to_string();
+        }
+    }
+
     let req: ResponseInterceptRequest = match serde_json::from_slice(request) {
         Ok(v) => v,
         Err(e) => {
@@ -217,6 +307,18 @@ fn handle_response_intercept_after(request: &[u8]) -> String {
 
     // 只拦截模型列表响应，非 model_list 直接放行，避免影响正常推理性能。
     if !req.kind.is_empty() && req.kind != "model_list" {
+        return r#"{"ok":true,"result":{}}"#.to_string();
+    }
+
+    let inbound_depth = extract_probe_depth(&req.request_headers);
+    if inbound_depth >= MAX_PROBE_DEPTH {
+        host_log(
+            "warn",
+            &format!(
+                "skipping upstream probe because {}={} reached limit {}",
+                PROBE_DEPTH_HEADER, inbound_depth, MAX_PROBE_DEPTH
+            ),
+        );
         return r#"{"ok":true,"result":{}}"#.to_string();
     }
 
@@ -237,7 +339,11 @@ fn handle_response_intercept_after(request: &[u8]) -> String {
         Err(_) => PluginConfig::default(),
     };
 
-    let catalog = match upstream::fetch_catalog(&cfg, req.host_callback_id.as_deref()) {
+    let catalog = match upstream::fetch_catalog(
+        &cfg,
+        req.host_callback_id.as_deref(),
+        inbound_depth.saturating_add(1),
+    ) {
         Ok(cat) => cat,
         Err(e) => {
             host_log("warn", &format!("upstream thinking catalog fetch failed: {e}"));
@@ -269,4 +375,30 @@ fn error_envelope(code: &str, message: &str) -> String {
         }
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_peeks_kind_without_full_parse() {
+        assert_eq!(
+            fast_peek_kind(br#"{"Kind":"execution","Body":"HUGE_BASE64"}"#),
+            Some("execution")
+        );
+        assert_eq!(
+            fast_peek_kind(br#" { "Kind" : "model_list" , "Body" : "abc" } "#),
+            Some("model_list")
+        );
+        assert_eq!(fast_peek_kind(br#"{"Body":"abc","Kind":"execution"}"#), None);
+    }
+
+    #[test]
+    fn negotiates_schema_version_safely_across_hosts() {
+        assert_eq!(negotiate_schema_version(0), 1);
+        assert_eq!(negotiate_schema_version(11), 11);
+        assert_eq!(negotiate_schema_version(13), 13);
+        assert_eq!(negotiate_schema_version(99), MAX_SCHEMA_VERSION);
+    }
 }

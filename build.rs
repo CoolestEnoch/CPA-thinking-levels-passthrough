@@ -50,9 +50,19 @@ fn main() {
         "pthread_key_create",
         "pthread_key_delete",
         "pthread_setspecific",
+        "pthread_create",
+        "pthread_join",
+        "pthread_detach",
+        "pthread_getattr_np",
+        "pthread_attr_setstacksize",
+        "pthread_attr_getstack",
+        "pthread_attr_getguardsize",
+        "pthread_setname_np",
+        "dlsym",
     ] {
         println!("cargo:rustc-cdylib-link-arg=-Wl,--wrap={sym}");
     }
     println!("cargo:rustc-cdylib-link-arg=-Wl,--no-as-needed");
     println!("cargo:rustc-cdylib-link-arg=-lpthread");
+    println!("cargo:rustc-cdylib-link-arg=-ldl");
 }
